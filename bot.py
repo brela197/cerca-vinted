@@ -91,6 +91,7 @@ class Blocked(Exception):
 
 API_PATHS = ["/api/v2/catalog/items", "/web/api/core/catalog/items"]
 _good_path = [API_PATHS[0]]
+_home_info = ["?"]
 _client = None
 _last_block_alert = 0.0
 
@@ -107,7 +108,12 @@ async def get_client(force_new=False):
                 pass
         proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
         _client = AsyncSession(impersonate="chrome", timeout=30, proxies=proxies)
-        await _client.get(BASE + "/", headers={"Accept-Language": "it-IT,it;q=0.9"})
+        h = await _client.get(BASE + "/", headers={"Accept-Language": "it-IT,it;q=0.9"})
+        try:
+            names = ",".join(sorted(str(k) for k in _client.cookies.keys()))
+        except Exception:
+            names = "?"
+        _home_info[0] = f"home={h.status_code} cookie=[{names[:150]}]"
     return _client
 
 
@@ -124,6 +130,7 @@ async def fetch_items(s):
     params["time"] = str(int(time.time()))
     headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "it-IT,it;q=0.9"}
     last = None
+    dbg = ""
     for attempt in (1, 2):
         client = await get_client(force_new=(attempt == 2))
         # Vinted ha due percorsi per la ricerca: si prova prima quello che ha funzionato l'ultima volta
@@ -133,11 +140,13 @@ async def fetch_items(s):
             if r.status_code == 200:
                 _good_path[0] = path
                 return r.json().get("items", [])
+            body = " ".join((r.text or "")[:160].split())
+            dbg = f"{_home_info[0]} | {path} -> {r.status_code} | {body}"
             if r.status_code not in (401, 403, 404, 429):
-                raise RuntimeError(f"HTTP {r.status_code} su {path}")
+                raise RuntimeError(dbg)
         if attempt == 1:
             await asyncio.sleep(2)
-    raise Blocked(f"HTTP {last}")
+    raise Blocked(f"HTTP {last} | {dbg}")
 
 
 def item_price(item):
@@ -305,7 +314,7 @@ async def got_size(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.warning("baseline fallita: %s", e)
         extra = (
             "\n(Non sono riuscito a leggere Vinted ora: potresti ricevere anche annunci già esistenti.)"
-            f"\nDiagnosi: proxy {'attivo' if PROXY_URL else 'NON impostato'} | {type(e).__name__}: {str(e)[:250]}"
+            f"\nDiagnosi: proxy {'attivo' if PROXY_URL else 'NON impostato'} | {type(e).__name__}: {str(e)[:700]}"
         )
     await target.reply_text(f"✅ Ricerca #{s['id']} attiva:\n{describe(s)}{extra}")
     return ConversationHandler.END
