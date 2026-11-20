@@ -17,8 +17,8 @@ import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import httpx
 import psycopg
+from curl_cffi.requests import AsyncSession
 from psycopg.rows import dict_row
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -93,22 +93,18 @@ _last_block_alert = 0.0
 
 
 async def get_client(force_new=False):
-    """Client con cookie di sessione anonima (si ottengono visitando la home)."""
+    """Sessione che imita Chrome (anche l'impronta TLS) con i cookie anonimi di Vinted,
+    che si ottengono visitando prima la home."""
     global _client
     if _client is None or force_new:
         if _client is not None:
-            await _client.aclose()
-        _client = httpx.AsyncClient(
-            headers={
-                "User-Agent": UA,
-                "Accept-Language": "it-IT,it;q=0.9",
-                "Accept": "application/json, text/plain, */*",
-            },
-            follow_redirects=True,
-            timeout=30,
-            proxy=PROXY_URL,
-        )
-        await _client.get(BASE + "/")
+            try:
+                await _client.close()
+            except Exception:
+                pass
+        proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+        _client = AsyncSession(impersonate="chrome", timeout=30, proxies=proxies)
+        await _client.get(BASE + "/", headers={"Accept-Language": "it-IT,it;q=0.9"})
     return _client
 
 
@@ -124,13 +120,18 @@ async def fetch_items(s):
         params["price_to"] = str(int(s["max_price"]))
     for attempt in (1, 2):
         client = await get_client(force_new=(attempt == 2))
-        r = await client.get(BASE + "/api/v2/catalog/items", params=params)
-        if r.status_code in (401, 403, 429):
+        r = await client.get(
+            BASE + "/api/v2/catalog/items",
+            params=params,
+            headers={"Accept": "application/json, text/plain, */*", "Accept-Language": "it-IT,it;q=0.9"},
+        )
+        if r.status_code in (401, 403, 404, 429):
             if attempt == 2:
                 raise Blocked(f"HTTP {r.status_code}")
             await asyncio.sleep(2)
             continue
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
         return r.json().get("items", [])
     return []
 
