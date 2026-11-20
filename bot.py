@@ -15,6 +15,7 @@ import os
 import random
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import psycopg
@@ -88,6 +89,8 @@ class Blocked(Exception):
     pass
 
 
+API_PATHS = ["/api/v2/catalog/items", "/web/api/core/catalog/items"]
+_good_path = [API_PATHS[0]]
 _client = None
 _last_block_alert = 0.0
 
@@ -118,22 +121,23 @@ async def fetch_items(s):
     }
     if s["max_price"] is not None:
         params["price_to"] = str(int(s["max_price"]))
+    params["time"] = str(int(time.time()))
+    headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "it-IT,it;q=0.9"}
+    last = None
     for attempt in (1, 2):
         client = await get_client(force_new=(attempt == 2))
-        r = await client.get(
-            BASE + "/api/v2/catalog/items",
-            params=params,
-            headers={"Accept": "application/json, text/plain, */*", "Accept-Language": "it-IT,it;q=0.9"},
-        )
-        if r.status_code in (401, 403, 404, 429):
-            if attempt == 2:
-                raise Blocked(f"HTTP {r.status_code}")
+        # Vinted ha due percorsi per la ricerca: si prova prima quello che ha funzionato l'ultima volta
+        for path in sorted(API_PATHS, key=lambda p: p != _good_path[0]):
+            r = await client.get(BASE + path, params=params, headers=headers)
+            last = r.status_code
+            if r.status_code == 200:
+                _good_path[0] = path
+                return r.json().get("items", [])
+            if r.status_code not in (401, 403, 404, 429):
+                raise RuntimeError(f"HTTP {r.status_code} su {path}")
+        if attempt == 1:
             await asyncio.sleep(2)
-            continue
-        if r.status_code != 200:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        return r.json().get("items", [])
-    return []
+    raise Blocked(f"HTTP {last}")
 
 
 def item_price(item):
