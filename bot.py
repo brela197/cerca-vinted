@@ -222,10 +222,14 @@ def matches(item, s):
     price = item_price(item)
     if s["max_price"] is not None and price is not None and price > float(s["max_price"]):
         return False
-    if s["brand"] and s["brand"].lower() not in (item.get("brand_title") or "").lower():
+    # la marca è già nella ricerca: se Vinted non indica la marca, ci fidiamo
+    b = (item.get("brand_title") or "").lower()
+    if s["brand"] and b and s["brand"].lower() not in b and s["brand"].lower() not in (item.get("title") or "").lower():
         return False
-    if s["size"]:
-        tokens = [t.lower() for t in re.split(r"[/\s]+", item.get("size_title") or "") if t]
+    # la taglia si controlla solo se Vinted la indica
+    sz = item.get("size_title") or ""
+    if s["size"] and sz:
+        tokens = [t.lower() for t in re.split(r"[/\s,()]+", sz) if t]
         if s["size"].lower() not in tokens:
             return False
     return True
