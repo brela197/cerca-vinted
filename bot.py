@@ -362,13 +362,17 @@ async def got_size(update: Update, context: ContextTypes.DEFAULT_TYPE):
     s = row[0]
     # base di partenza: gli annunci già presenti non vengono segnalati
     try:
-        for item in await fetch_items(s):
+        items = await fetch_items(s)
+        for item in items:
             if item.get("id"):
                 await db(
                     "insert into cv_seen(search_id,item_id) values(%s,%s) on conflict do nothing",
                     (s["id"], int(item["id"])),
                 )
-        extra = ""
+        ok = [i for i in items if matches(i, s)]
+        extra = f"\nLetti da Vinted: {len(items)} annunci, {len(ok)} corrispondono ai tuoi filtri."
+        for item in ok[:3]:
+            await target.reply_text("Esempio (già presente, non è un nuovo avviso):\n" + format_item(item))
     except Exception as e:
         log.warning("baseline fallita: %s", e)
         extra = (
