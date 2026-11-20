@@ -298,7 +298,10 @@ async def got_size(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra = ""
     except Exception as e:
         log.warning("baseline fallita: %s", e)
-        extra = "\n(Non sono riuscito a leggere Vinted ora: potresti ricevere anche annunci già esistenti.)"
+        extra = (
+            "\n(Non sono riuscito a leggere Vinted ora: potresti ricevere anche annunci già esistenti.)"
+            f"\nDiagnosi: proxy {'attivo' if PROXY_URL else 'NON impostato'} | {type(e).__name__}: {str(e)[:250]}"
+        )
     await target.reply_text(f"✅ Ricerca #{s['id']} attiva:\n{describe(s)}{extra}")
     return ConversationHandler.END
 
