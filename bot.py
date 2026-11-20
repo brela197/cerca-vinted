@@ -6,7 +6,8 @@ Variabili d'ambiente su Render:
   BOT_TOKEN      token del NUOVO bot (da BotFather)
   DATABASE_URL   connection string Postgres (Supabase, quella del pooler)
   ALLOWED_IDS    (facoltativo) id Telegram autorizzati, separati da virgola
-  INTERVAL       (facoltativo) secondi tra un controllo e l'altro, default 120
+  INTERVAL       (facoltativo) secondi tra un controllo e l'altro, default 300
+  PROXY_URL      (facoltativo) proxy residenziale, es. http://utente:password@host:porta
 """
 import asyncio
 import logging
@@ -36,7 +37,8 @@ log = logging.getLogger("cerca-vinted")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 ALLOWED_IDS = {int(x) for x in os.environ.get("ALLOWED_IDS", "").split(",") if x.strip()}
-INTERVAL = int(os.environ.get("INTERVAL", "120"))
+INTERVAL = int(os.environ.get("INTERVAL", "300"))
+PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -100,7 +102,8 @@ async def get_client(force_new=False):
                 "Accept": "application/json, text/plain, */*",
             },
             follow_redirects=True,
-            timeout=20,
+            timeout=30,
+            proxy=PROXY_URL,
         )
         await _client.get(BASE + "/")
     return _client
@@ -111,7 +114,7 @@ async def fetch_items(s):
     params = {
         "search_text": text,
         "order": "newest_first",
-        "per_page": "30",
+        "per_page": "20",
         "page": "1",
     }
     if s["max_price"] is not None:
