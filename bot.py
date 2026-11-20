@@ -32,6 +32,9 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# httpx scrive nei log l'indirizzo completo delle richieste a Telegram, che contiene il token del bot
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("cerca-vinted")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
