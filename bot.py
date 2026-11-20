@@ -89,8 +89,7 @@ class Blocked(Exception):
     pass
 
 
-API_PATHS = ["/api/v2/catalog/items", "/web/api/core/catalog/items"]
-_good_path = [API_PATHS[0]]
+API_URL = "https://api.vinted.it/svc-catalogue/items"
 _home_info = ["?"]
 _client = None
 _last_block_alert = 0.0
@@ -98,7 +97,7 @@ _last_block_alert = 0.0
 
 async def get_client(force_new=False):
     """Sessione che imita Chrome (anche l'impronta TLS) con i cookie anonimi di Vinted,
-    che si ottengono visitando prima la home."""
+    che si ottengono visitando prima la home. Da lì si prendono i due cookie usati come chiave."""
     global _client
     if _client is None or force_new:
         if _client is not None:
@@ -117,32 +116,92 @@ async def get_client(force_new=False):
     return _client
 
 
+def _cookie(client, name):
+    try:
+        return client.cookies.get(name)
+    except Exception:
+        return None
+
+
+def find_items(o):
+    """Trova l'elenco degli annunci nella risposta, qualunque sia la struttura."""
+    if isinstance(o, dict):
+        for k in ("items", "catalog_items", "results"):
+            if isinstance(o.get(k), list):
+                return o[k]
+        for v in o.values():
+            r = find_items(v)
+            if r is not None:
+                return r
+    elif isinstance(o, list):
+        if o and all(isinstance(x, dict) for x in o) and any("id" in x for x in o):
+            return o
+        for x in o:
+            r = find_items(x)
+            if r is not None:
+                return r
+    return None
+
+
+def normalize(it):
+    def g(*keys):
+        for k in keys:
+            v = it.get(k)
+            if v not in (None, "", {}):
+                return v
+        return None
+
+    def name_of(v):
+        if isinstance(v, dict):
+            return v.get("title") or v.get("name") or ""
+        return v or ""
+
+    iid = g("id")
+    return {
+        "id": iid,
+        "title": g("title", "name") or "",
+        "price": g("price", "total_item_price"),
+        "brand_title": name_of(g("brand_title", "brand")),
+        "size_title": name_of(g("size_title", "size")),
+        "url": g("url", "path") or (f"/items/{iid}" if iid else ""),
+    }
+
+
 async def fetch_items(s):
     text = s["keywords"] + (" " + s["brand"] if s["brand"] else "")
-    params = {
-        "search_text": text,
-        "order": "newest_first",
-        "per_page": "20",
-        "page": "1",
-    }
+    params = {"search_text": text, "order": "newest_first", "page": "1", "per_page": "20"}
     if s["max_price"] is not None:
         params["price_to"] = str(int(s["max_price"]))
-    params["time"] = str(int(time.time()))
-    headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "it-IT,it;q=0.9"}
     last = None
     dbg = ""
     for attempt in (1, 2):
         client = await get_client(force_new=(attempt == 2))
-        # Vinted ha due percorsi per la ricerca: si prova prima quello che ha funzionato l'ultima volta
-        for path in sorted(API_PATHS, key=lambda p: p != _good_path[0]):
-            r = await client.get(BASE + path, params=params, headers=headers)
+        token = _cookie(client, "access_token_web")
+        anon = _cookie(client, "anon_id")
+        base_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "it-IT,it;q=0.9",
+            "Origin": BASE,
+            "Referer": BASE + "/",
+        }
+        if token:
+            base_headers["Authorization"] = f"Bearer {token}"
+        if anon:
+            base_headers["x-anon-id"] = anon
+        # prima senza l'intestazione Locale, poi con
+        for extra in ({}, {"Locale": "it-IT"}):
+            r = await client.get(API_URL, params=params, headers={**base_headers, **extra})
             last = r.status_code
             if r.status_code == 200:
-                _good_path[0] = path
-                return r.json().get("items", [])
+                data = r.json()
+                found = find_items(data)
+                if found is None:
+                    keys = list(data.keys())[:12] if isinstance(data, dict) else type(data).__name__
+                    raise RuntimeError(f"risposta 200 senza elenco annunci, chiavi: {keys}")
+                return [normalize(x) for x in found if isinstance(x, dict)]
             body = " ".join((r.text or "")[:160].split())
-            dbg = f"{_home_info[0]} | {path} -> {r.status_code} | {body}"
-            if r.status_code not in (401, 403, 404, 429):
+            dbg = f"{_home_info[0]} token={'si' if token else 'NO'} anon={'si' if anon else 'NO'} | {r.status_code} | {body}"
+            if r.status_code not in (400, 401, 403, 404, 429):
                 raise RuntimeError(dbg)
         if attempt == 1:
             await asyncio.sleep(2)
@@ -152,7 +211,7 @@ async def fetch_items(s):
 def item_price(item):
     p = item.get("price")
     if isinstance(p, dict):
-        p = p.get("amount")
+        p = p.get("amount") or p.get("value")
     try:
         return float(p)
     except (TypeError, ValueError):
