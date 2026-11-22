@@ -344,7 +344,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Ciao! Ti avviso quando compaiono nuovi annunci su Vinted.\n\n"
         "/aiuto – spiegazione passo passo\n"
-        "/nuova – crea una ricerca\n/marche – aggiungi tante marche insieme\n"
+        "/nuova – crea una ricerca\n/marche – aggiungi tante marche insieme\n/materiali – cerca per materiale (es. 100% cashmere)\n"
         "/lista – vedi le ricerche\n/rimuovi – togli una ricerca\n/svuota – togli tutte le ricerche"
     )
 
@@ -364,6 +364,7 @@ HELP = (
     "Altri comandi:\n"
     "/marche – incolli un elenco di marche (una per riga, prezzo e condizioni dopo «;», es. Canali; 40; ottime) "
     "e crea tante ricerche in una volta\n"
+    "/materiali – come /marche, ma per materiali o parole (es. 100% cashmere; 30; ottime)\n"
     "/lista – vedi le tue ricerche attive\n"
     "/rimuovi – togli una ricerca\n"
     "/svuota – togli tutte le tue ricerche\n"
@@ -548,9 +549,23 @@ async def on_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.message.edit_text(f"Ricerca #{sid} rimossa.")
 
 
+async def materiali(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return ConversationHandler.END
+    context.user_data["bulk_mode"] = "mat"
+    await update.message.reply_text(
+        "Incolla l'elenco dei materiali o delle parole da cercare, una per riga, in un solo messaggio.\n"
+        "Prezzo massimo e condizioni sono facoltativi, dopo il punto e virgola.\n"
+        "Condizioni: cartellino, nuovo, ottime (= ottime in su), buone (= buone in su), tutte.\n\n"
+        "100% cashmere; 30; ottime\nPura seta; 20\nAlpaca\n\n/annulla per uscire."
+    )
+    return BULK
+
+
 async def marche(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return ConversationHandler.END
+    context.user_data.pop("bulk_mode", None)
     await update.message.reply_text(
         "Incolla l'elenco delle marche, una per riga, in un solo messaggio.\n"
         "Prezzo massimo e condizioni sono facoltativi, dopo il punto e virgola.\n"
@@ -562,8 +577,11 @@ async def marche(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def got_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    mat = context.user_data.pop("bulk_mode", None) == "mat"
     rows = await db(
-        "select lower(brand) as b from cv_searches where chat_id=%s and active and brand is not null",
+        "select lower(keywords) as b from cv_searches where chat_id=%s and active and brand is null"
+        if mat
+        else "select lower(brand) as b from cv_searches where chat_id=%s and active and brand is not null",
         (chat_id,),
         fetch=True,
     )
@@ -585,12 +603,12 @@ async def got_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
             mp = None
         await db(
             "insert into cv_searches(chat_id,keywords,max_price,brand,size,conditions) values(%s,%s,%s,%s,%s,%s)",
-            (chat_id, name, mp, name, None, code),
+            (chat_id, name, mp, None if mat else name, None, code),
         )
         have.add(name.lower())
         added += 1
     await update.message.reply_text(
-        f"✅ Aggiunte {added} marche" + (f" ({skipped} già presenti o saltate)" if skipped else "") + ".\n"
+        f"✅ Aggiunte {added} " + ("ricerche per materiale" if mat else "marche") + (f" ({skipped} già presenti o saltate)" if skipped else "") + ".\n"
         f"Ne controllo {BATCH} ogni {INTERVAL // 60} minuti, a rotazione. "
         "Gli annunci già presenti non vengono segnalati."
     )
@@ -648,7 +666,7 @@ def main():
         fallbacks=[CommandHandler("annulla", annulla)],
     )
     bulk = ConversationHandler(
-        entry_points=[CommandHandler("marche", marche)],
+        entry_points=[CommandHandler("marche", marche), CommandHandler("materiali", materiali)],
         states={BULK: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_bulk)]},
         fallbacks=[CommandHandler("annulla", annulla)],
     )
