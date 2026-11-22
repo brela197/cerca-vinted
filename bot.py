@@ -44,6 +44,13 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 ALLOWED_IDS = {int(x) for x in os.environ.get("ALLOWED_IDS", "").split(",") if x.strip()}
 INTERVAL = int(os.environ.get("INTERVAL", "300"))
 BATCH = max(1, int(os.environ.get("BATCH", "25")))
+# massimo di avvisi per ogni giro (i più economici passano, gli altri vengono saltati)
+MAX_ALERTS = max(1, int(os.environ.get("MAX_ALERTS", "12")))
+# parole che scartano l'annuncio se compaiono nel titolo
+EXCLUDE = [w.strip().lower() for w in os.environ.get(
+    "EXCLUDE",
+    "orologio,uhr,watch,libro,libri,book,quadro,gioco,giochi,puzzle,profumo,parfum,cover,custodia,peluche,lego,cd,dvd,vinile",
+).split(",") if w.strip()]
 PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
@@ -251,6 +258,16 @@ def matches(item, s):
     b = (item.get("brand_title") or "").lower()
     if s["brand"] and b and s["brand"].lower() not in b and s["brand"].lower() not in (item.get("title") or "").lower():
         return False
+    title = (item.get("title") or "").lower()
+    if any(re.search(r"\b" + re.escape(w) + r"\b", title) for w in EXCLUDE):
+        return False
+    # ricerca per materiale: le parole chiave (senza "100%", "puro") devono stare nel titolo
+    if not s["brand"]:
+        words = [w for w in re.findall(r"[a-zà-ú0-9]+", s["keywords"].lower())
+                 if len(w) >= 3 and w not in ("puro", "pura", "100")]
+        hay = title + " " + b
+        if words and not all(w in hay for w in words):
+            return False
     # la taglia si controlla solo se Vinted la indica
     sz = item.get("size_title") or ""
     if s["size"] and sz:
@@ -285,6 +302,7 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
     start = _offset % n
     searches = [all_s[(start + i) % n] for i in range(min(BATCH, n))]
     _offset = (start + BATCH) % n
+    candidates = {}
     for s in searches:
         try:
             items = await fetch_items(s)
@@ -313,20 +331,33 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
             await asyncio.sleep(random.uniform(3, 6))
             continue
         new = [i for i in items if i.get("id") and int(i["id"]) not in seen]
-        sent = 0
-        for item in reversed(new):  # dal più vecchio al più recente
-            if matches(item, s) and sent < 10:
-                try:
-                    await context.bot.send_message(s["chat_id"], format_item(item))
-                    sent += 1
-                except Exception:
-                    log.exception("invio fallito")
+        for item in new:
+            if matches(item, s):
+                pr = item_price(item)
+                candidates.setdefault((s["chat_id"], int(item["id"])), (pr if pr is not None else 9999, item))
         for item in new:
             await db(
                 "insert into cv_seen(search_id,item_id) values(%s,%s) on conflict do nothing",
                 (s["id"], int(item["id"])),
             )
         await asyncio.sleep(random.uniform(3, 6))
+
+    # invio: per ogni chat solo i MAX_ALERTS più economici del giro
+    by_chat = {}
+    for (chat_id, _iid), (pr, item) in candidates.items():
+        by_chat.setdefault(chat_id, []).append((pr, item))
+    for chat_id, lst in by_chat.items():
+        lst.sort(key=lambda x: x[0])
+        for pr, item in lst[:MAX_ALERTS]:
+            try:
+                await context.bot.send_message(chat_id, format_item(item))
+            except Exception:
+                log.exception("invio fallito")
+        if len(lst) > MAX_ALERTS:
+            try:
+                await context.bot.send_message(chat_id, f"… altri {len(lst) - MAX_ALERTS} annunci saltati (restano i più economici).")
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- comandi
