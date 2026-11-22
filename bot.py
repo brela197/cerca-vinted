@@ -8,6 +8,7 @@ Variabili d'ambiente su Render:
   ALLOWED_IDS    (facoltativo) id Telegram autorizzati, separati da virgola
   INTERVAL       (facoltativo) secondi tra un controllo e l'altro, default 300
   PROXY_URL      (facoltativo) proxy residenziale, es. http://utente:password@host:porta
+  BATCH          (facoltativo) quante ricerche controllare per giro, default 25
 """
 import asyncio
 import logging
@@ -42,6 +43,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 ALLOWED_IDS = {int(x) for x in os.environ.get("ALLOWED_IDS", "").split(",") if x.strip()}
 INTERVAL = int(os.environ.get("INTERVAL", "300"))
+BATCH = max(1, int(os.environ.get("BATCH", "25")))
 PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
@@ -49,7 +51,24 @@ UA = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 
-KW, PRICE, BRAND, SIZE = range(4)
+KW, PRICE, BRAND, SIZE, BULK, COND = range(6)
+
+# codici "stato" di Vinted: 6 nuovo con cartellino, 1 nuovo senza cartellino, 2 ottime, 3 buone, 4 soddisfacenti
+COND_LABELS = {
+    "6": "nuovo con cartellino",
+    "6,1": "nuovo",
+    "6,1,2": "ottime in su",
+    "6,1,2,3": "buone in su",
+}
+COND_WORDS = {
+    "cartellino": "6",
+    "nuovo": "6,1",
+    "ottime": "6,1,2",
+    "ottimo": "6,1,2",
+    "buone": "6,1,2,3",
+    "buono": "6,1,2,3",
+    "tutte": None,  # nessun filtro
+}
 
 
 # ----------------------------------------------------------------- database
@@ -75,6 +94,7 @@ def init_db():
             active boolean default true,
             created_at timestamptz default now())"""
     )
+    _db("alter table cv_searches add column if not exists conditions text")
     _db(
         """create table if not exists cv_seen (
             search_id int not null,
@@ -93,6 +113,7 @@ API_URL = "https://api.vinted.it/svc-catalogue/items"
 _home_info = ["?"]
 _client = None
 _last_block_alert = 0.0
+_offset = 0
 
 
 async def get_client(force_new=False):
@@ -168,10 +189,14 @@ def normalize(it):
 
 
 async def fetch_items(s):
-    text = s["keywords"] + (" " + s["brand"] if s["brand"] else "")
+    text = s["keywords"]
+    if s["brand"] and s["brand"].lower() not in text.lower():
+        text += " " + s["brand"]
     params = {"search_text": text, "order": "newest_first", "page": "1", "per_page": "20"}
     if s["max_price"] is not None:
         params["price_to"] = str(int(s["max_price"]))
+    if s.get("conditions"):
+        params["status_ids"] = s["conditions"]
     last = None
     dbg = ""
     for attempt in (1, 2):
@@ -251,8 +276,15 @@ def format_item(item):
 
 # ------------------------------------------------------------ controllo job
 async def poll(context: ContextTypes.DEFAULT_TYPE):
-    global _last_block_alert
-    searches = await db("select * from cv_searches where active", fetch=True)
+    global _last_block_alert, _offset
+    all_s = await db("select * from cv_searches where active order by id", fetch=True)
+    if not all_s:
+        return
+    # con tante ricerche (es. un elenco di marche) se ne controlla un gruppo per giro, a rotazione
+    n = len(all_s)
+    start = _offset % n
+    searches = [all_s[(start + i) % n] for i in range(min(BATCH, n))]
+    _offset = (start + BATCH) % n
     for s in searches:
         try:
             items = await fetch_items(s)
@@ -270,6 +302,16 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
 
         rows = await db("select item_id from cv_seen where search_id=%s", (s["id"],), fetch=True)
         seen = {r["item_id"] for r in rows}
+        if not seen:
+            # ricerca appena creata (es. con /marche): gli annunci già presenti non si segnalano
+            for item in items:
+                if item.get("id"):
+                    await db(
+                        "insert into cv_seen(search_id,item_id) values(%s,%s) on conflict do nothing",
+                        (s["id"], int(item["id"])),
+                    )
+            await asyncio.sleep(random.uniform(3, 6))
+            continue
         new = [i for i in items if i.get("id") and int(i["id"]) not in seen]
         sent = 0
         for item in reversed(new):  # dal più vecchio al più recente
@@ -301,8 +343,41 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "Ciao! Ti avviso quando compaiono nuovi annunci su Vinted.\n\n"
-        "/nuova – crea una ricerca\n/lista – vedi le ricerche\n/rimuovi – togli una ricerca"
+        "/aiuto – spiegazione passo passo\n"
+        "/nuova – crea una ricerca\n/marche – aggiungi tante marche insieme\n"
+        "/lista – vedi le ricerche\n/rimuovi – togli una ricerca\n/svuota – togli tutte le ricerche"
     )
+
+
+HELP = (
+    "📖 Come si usa, passo passo\n\n"
+    "1️⃣ Scrivi /nuova per creare una ricerca.\n"
+    "2️⃣ Il bot ti chiede 4 cose, una alla volta:\n"
+    "   • Parole chiave (es. giacca barbour)\n"
+    "   • Prezzo massimo in € (solo il numero, es. 40)\n"
+    "   • Marca (es. Barbour)\n"
+    "   • Taglia (es. M, 42, 38)\n"
+    "   • Condizioni minime (nuovo, ottime in su, buone in su, tutte)\n"
+    "   Prezzo, marca, taglia e condizioni sono facoltativi: tocca «Salta ⏭» o «Tutte».\n"
+    "3️⃣ Fatto: il bot ti scrive qui appena compare un nuovo annuncio che corrisponde. "
+    "Gli annunci già presenti non vengono segnalati.\n\n"
+    "Altri comandi:\n"
+    "/marche – incolli un elenco di marche (una per riga, prezzo e condizioni dopo «;», es. Canali; 40; ottime) "
+    "e crea tante ricerche in una volta\n"
+    "/lista – vedi le tue ricerche attive\n"
+    "/rimuovi – togli una ricerca\n"
+    "/svuota – togli tutte le tue ricerche\n"
+    "/annulla – esci da una domanda a metà\n\n"
+    "Le ricerche sono personali: ognuno vede e gestisce solo le sue.\n"
+    "Il controllo parte ogni pochi minuti: più ricerche hai, più tempo serve per un giro completo. "
+    "Meglio poche ricerche precise (con prezzo massimo) che tantissime generiche."
+)
+
+
+async def aiuto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text(HELP)
 
 
 async def nuova(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -356,11 +431,32 @@ async def got_size(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["size"] = update.message.text.strip()
         target = update.message
 
+    await target.reply_text("Condizioni minime?", reply_markup=cond_kb())
+    return COND
+
+
+def cond_kb():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Nuovo con cartellino", callback_data="cond:6")],
+            [InlineKeyboardButton("Nuovo (anche senza cartellino)", callback_data="cond:6,1")],
+            [InlineKeyboardButton("Ottime in su", callback_data="cond:6,1,2")],
+            [InlineKeyboardButton("Buone in su", callback_data="cond:6,1,2,3")],
+            [InlineKeyboardButton("Tutte ⏭", callback_data="cond:")],
+        ]
+    )
+
+
+async def got_cond(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    context.user_data["conditions"] = q.data.split(":", 1)[1] or None
+    target = q.message
     d = context.user_data
     row = await db(
-        "insert into cv_searches(chat_id,keywords,max_price,brand,size) "
-        "values(%s,%s,%s,%s,%s) returning *",
-        (target.chat_id, d["keywords"], d.get("max_price"), d.get("brand"), d.get("size")),
+        "insert into cv_searches(chat_id,keywords,max_price,brand,size,conditions) "
+        "values(%s,%s,%s,%s,%s,%s) returning *",
+        (target.chat_id, d["keywords"], d.get("max_price"), d.get("brand"), d.get("size"), d.get("conditions")),
         fetch=True,
     )
     s = row[0]
@@ -400,6 +496,8 @@ def describe(s):
         parts.append(f"🏷 {s['brand']}")
     if s["size"]:
         parts.append(f"📏 {s['size']}")
+    if s.get("conditions"):
+        parts.append("✨ " + COND_LABELS.get(s["conditions"], s["conditions"]))
     return " • ".join(parts)
 
 
@@ -414,7 +512,15 @@ async def lista(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("Nessuna ricerca attiva. Usa /nuova.")
         return
-    await update.message.reply_text("\n".join(f"#{r['id']}  {describe(r)}" for r in rows))
+    lines = [f"#{r['id']}  {describe(r)}" for r in rows]
+    chunk = ""
+    for ln in lines:
+        if len(chunk) + len(ln) + 1 > 3500:
+            await update.message.reply_text(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk:
+        await update.message.reply_text(chunk)
 
 
 async def rimuovi(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -428,8 +534,9 @@ async def rimuovi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("Nessuna ricerca da rimuovere.")
         return
-    kb = [[InlineKeyboardButton(f"🗑 #{r['id']} {r['keywords'][:30]}", callback_data=f"del:{r['id']}")] for r in rows]
-    await update.message.reply_text("Quale ricerca vuoi togliere?", reply_markup=InlineKeyboardMarkup(kb))
+    kb = [[InlineKeyboardButton(f"🗑 #{r['id']} {r['keywords'][:30]}", callback_data=f"del:{r['id']}")] for r in rows[:30]]
+    extra = f"\n(Mostro le prime 30 su {len(rows)}. Per toglierle tutte: /svuota)" if len(rows) > 30 else ""
+    await update.message.reply_text("Quale ricerca vuoi togliere?" + extra, reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def on_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -439,6 +546,64 @@ async def on_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await db("update cv_searches set active=false where id=%s and chat_id=%s", (sid, q.message.chat_id))
     await db("delete from cv_seen where search_id=%s", (sid,))
     await q.message.edit_text(f"Ricerca #{sid} rimossa.")
+
+
+async def marche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "Incolla l'elenco delle marche, una per riga, in un solo messaggio.\n"
+        "Prezzo massimo e condizioni sono facoltativi, dopo il punto e virgola.\n"
+        "Condizioni: cartellino, nuovo, ottime (= ottime in su), buone (= buone in su), tutte.\n\n"
+        "Canali; 40; ottime\nMalo; 30\nTod's\n\n/annulla per uscire."
+    )
+    return BULK
+
+
+async def got_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    rows = await db(
+        "select lower(brand) as b from cv_searches where chat_id=%s and active and brand is not null",
+        (chat_id,),
+        fetch=True,
+    )
+    have = {r["b"] for r in rows}
+    added = skipped = 0
+    for line in update.message.text.splitlines():
+        name, _, rest = line.partition(";")
+        price, _, cond = rest.partition(";")
+        code = COND_WORDS.get(cond.strip().lower())
+        name = name.strip().rstrip(",").strip()
+        if not name:
+            continue
+        if name.lower() in have or added >= 300:
+            skipped += 1
+            continue
+        try:
+            mp = float(price.replace(",", ".").strip()) if price.strip() else None
+        except ValueError:
+            mp = None
+        await db(
+            "insert into cv_searches(chat_id,keywords,max_price,brand,size,conditions) values(%s,%s,%s,%s,%s,%s)",
+            (chat_id, name, mp, name, None, code),
+        )
+        have.add(name.lower())
+        added += 1
+    await update.message.reply_text(
+        f"✅ Aggiunte {added} marche" + (f" ({skipped} già presenti o saltate)" if skipped else "") + ".\n"
+        f"Ne controllo {BATCH} ogni {INTERVAL // 60} minuti, a rotazione. "
+        "Gli annunci già presenti non vengono segnalati."
+    )
+    return ConversationHandler.END
+
+
+async def svuota(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    cid = update.effective_chat.id
+    await db("delete from cv_seen where search_id in (select id from cv_searches where chat_id=%s)", (cid,))
+    await db("update cv_searches set active=false where chat_id=%s", (cid,))
+    await update.message.reply_text("Tutte le ricerche sono state tolte.")
 
 
 # --------------------------------------------------------- server per Render
@@ -478,11 +643,21 @@ def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_size),
                 CallbackQueryHandler(got_size, pattern="^skip$"),
             ],
+            COND: [CallbackQueryHandler(got_cond, pattern="^cond:")],
         },
         fallbacks=[CommandHandler("annulla", annulla)],
     )
+    bulk = ConversationHandler(
+        entry_points=[CommandHandler("marche", marche)],
+        states={BULK: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_bulk)]},
+        fallbacks=[CommandHandler("annulla", annulla)],
+    )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("aiuto", aiuto))
+    app.add_handler(CommandHandler("help", aiuto))
     app.add_handler(flow)
+    app.add_handler(bulk)
+    app.add_handler(CommandHandler("svuota", svuota))
     app.add_handler(CommandHandler("lista", lista))
     app.add_handler(CommandHandler("rimuovi", rimuovi))
     app.add_handler(CallbackQueryHandler(on_delete, pattern="^del:"))
