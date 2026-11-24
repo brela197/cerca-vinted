@@ -9,6 +9,7 @@ Variabili d'ambiente su Render:
   INTERVAL       (facoltativo) secondi tra un controllo e l'altro, default 300
   PROXY_URL      (facoltativo) proxy residenziale, es. http://utente:password@host:porta
   BATCH          (facoltativo) quante ricerche controllare per giro, default 25
+  PRIORITY       (facoltativo) marche controllate a ogni giro, separate da virgola
 """
 import asyncio
 import logging
@@ -51,6 +52,8 @@ EXCLUDE = [w.strip().lower() for w in os.environ.get(
     "EXCLUDE",
     "orologio,uhr,watch,libro,libri,book,quadro,gioco,giochi,puzzle,profumo,parfum,cover,custodia,peluche,lego,cd,dvd,vinile",
 ).split(",") if w.strip()]
+# marche/parole da controllare a OGNI giro (le altre vanno a rotazione), es. PRIORITY="brunello cucinelli,loro piana,hermès"
+PRIORITY = [w.strip().lower() for w in os.environ.get("PRIORITY", "").split(",") if w.strip()]
 PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
@@ -298,10 +301,19 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
     if not all_s:
         return
     # con tante ricerche (es. un elenco di marche) se ne controlla un gruppo per giro, a rotazione
-    n = len(all_s)
-    start = _offset % n
-    searches = [all_s[(start + i) % n] for i in range(min(BATCH, n))]
-    _offset = (start + BATCH) % n
+    def is_prio(x):
+        t = ((x["brand"] or "") + " " + x["keywords"]).lower()
+        return any(p in t for p in PRIORITY)
+
+    prio = [x for x in all_s if is_prio(x)]
+    rest = [x for x in all_s if not is_prio(x)]
+    room = max(0, BATCH - len(prio))
+    searches = list(prio)
+    if rest and room:
+        n = len(rest)
+        start = _offset % n
+        searches += [rest[(start + i) % n] for i in range(min(room, n))]
+        _offset = (start + room) % n
     candidates = {}
     for s in searches:
         try:
