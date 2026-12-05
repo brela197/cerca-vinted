@@ -597,6 +597,31 @@ async def esclusioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mostra i campi grezzi del primo annuncio che Vinted restituisce per la prima ricerca attiva."""
+    if not allowed(update):
+        return
+    rows = await db("select * from cv_searches where active and chat_id=%s order by id limit 1",
+                    (update.effective_chat.id,), fetch=True)
+    if not rows:
+        await update.message.reply_text("Nessuna ricerca attiva.")
+        return
+    try:
+        client = await get_client()
+        s = rows[0]
+        r = await client.get(API_URL, params={"search_text": s["keywords"], "order": "newest_first", "per_page": "3"},
+                             headers={"Accept": "application/json", "Accept-Language": "it-IT,it;q=0.9"})
+        found = find_items(r.json()) or []
+        if not found:
+            await update.message.reply_text(f"Nessun annuncio (HTTP {r.status_code}).")
+            return
+        import json
+        raw = json.dumps(found[0], ensure_ascii=False)[:3500]
+        await update.message.reply_text("Primo annuncio grezzo:\n" + raw)
+    except Exception as e:
+        await update.message.reply_text(f"Errore: {type(e).__name__}: {str(e)[:300]}")
+
+
 async def tendenze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
@@ -967,6 +992,7 @@ def main():
     app.add_handler(flow)
     app.add_handler(bulk)
     app.add_handler(CommandHandler("tendenze", tendenze))
+    app.add_handler(CommandHandler("debug", debug))
     app.add_handler(CommandHandler("escludi", escludi))
     app.add_handler(CommandHandler("includi", includi))
     app.add_handler(CommandHandler("esclusioni", esclusioni))
