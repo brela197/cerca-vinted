@@ -49,8 +49,11 @@ MAX_ALERTS = max(1, int(os.environ.get("MAX_ALERTS", "12")))
 # parole che scartano l'annuncio se compaiono nel titolo
 EXCLUDE = [w.strip().lower() for w in os.environ.get(
     "EXCLUDE",
-    "orologio,uhr,watch,libro,libri,book,quadro,gioco,giochi,puzzle,profumo,parfum,cover,custodia,peluche,lego,cd,dvd,vinile",
+    "cravatta,cravatte,cravattino,tie,papillon,orologio,uhr,watch,libro,libri,book,quadro,gioco,giochi,puzzle,profumo,parfum,cover,custodia,peluche,lego,cd,dvd,vinile",
 ).split(",") if w.strip()]
+# marche da controllare spesso (annunci che spariscono in pochi secondi), separate da virgola
+FAST_BRANDS = [w.strip().lower() for w in os.environ.get("FAST_BRANDS", "cucinelli").split(",") if w.strip()]
+FAST_INTERVAL = max(10, int(os.environ.get("FAST_INTERVAL", "25")))
 PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
@@ -109,6 +112,8 @@ def init_db():
             seen_at timestamptz default now(),
             primary key (search_id, item_id))"""
     )
+    _db("create table if not exists cv_exclude (word text primary key)")
+    _db("alter table cv_exclude add column if not exists except_brand text")
     _db(
         """create table if not exists cv_track (
             item_id bigint primary key,
@@ -201,6 +206,8 @@ def normalize(it):
         "price": g("price", "total_item_price"),
         "brand_title": name_of(g("brand_title", "brand")),
         "size_title": name_of(g("size_title", "size")),
+        "status": str(name_of(g("status", "condition", "item_condition")) or "").lower(),
+        "status_id": g("status_id", "condition_id"),
         "url": g("url", "path") or (f"/items/{iid}" if iid else ""),
     }
 
@@ -278,13 +285,49 @@ def matches(item, s):
     price = item_price(item)
     if s["max_price"] is not None and price is not None and price > float(s["max_price"]):
         return False
-    # la marca è già nella ricerca: se Vinted non indica la marca, ci fidiamo
+    # marca: se Vinted la indica deve corrispondere, altrimenti deve comparire nel titolo
     b = (item.get("brand_title") or "").lower()
-    if s["brand"] and b and s["brand"].lower() not in b and s["brand"].lower() not in (item.get("title") or "").lower():
-        return False
+    title0 = (item.get("title") or "").lower()
+    if s["brand"]:
+        toks = [w for w in re.findall(r"[a-zà-ú0-9]+", s["brand"].lower()) if len(w) >= 4] or [s["brand"].lower()]
+        hay0 = (b + " " + title0) if b else title0
+        if not all(w in hay0 for w in toks):
+            return False
+    # stato: se Vinted lo indica deve rientrare in quello richiesto
+    cond = s.get("conditions")
+    if cond:
+        allowed_ids = {int(x) for x in cond.split(",")}
+        sid = item.get("status_id")
+        st = item.get("status") or ""
+        if sid is not None:
+            try:
+                if int(sid) not in allowed_ids:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        elif st:
+            words = {6: "cartellino", 1: "senza cartellino", 2: "ottim", 3: "buon", 4: "soddisf"}
+            ok = any(words[i] in st for i in allowed_ids if i in words)
+            if "nuovo" in st and ({6, 1} & allowed_ids):
+                ok = True
+            if not ok:
+                return False
     title = (item.get("title") or "").lower()
-    if any(re.search(r"\b" + re.escape(w) + r"\b", title) for w in EXCLUDE):
-        return False
+    hay_s = title + " " + b
+    for w in EXCLUDE:
+        if re.search(r"\b" + re.escape(w) + r"\b", title):
+            # cravatte e simili: passano solo se la marca è in elenco (es. E. Marinella)
+            if w in TIE_WORDS and any(x in hay_s for x in TIE_OK):
+                continue
+            return False
+    # parole escluse da /escludi: valgono anche al plurale (cravatta/cravatte); possono avere un'eccezione
+    hay_x = title + " " + b
+    for w in _db_exclude:
+        if re.search(r"\b" + re.escape(_stem(w)), title):
+            exc = _exc_map.get(w, "")
+            if exc and exc in hay_x:
+                continue
+            return False
     # ricerca per materiale: le parole chiave (senza "100%", "puro") devono stare nel titolo
     if not s["brand"]:
         words = [w for w in re.findall(r"[a-zà-ú0-9]+", s["keywords"].lower())
@@ -301,24 +344,108 @@ def matches(item, s):
     return True
 
 
-def format_item(item):
+def format_item(item, s=None):
+    warn = ""
+    if DEFECT_RE.search(item.get("title") or ""):
+        warn += "⚠️ POSSIBILI DIFETTI\n"
+    if s and s.get("conditions") and not item.get("status") and item.get("status_id") is None:
+        warn += "❓ stato non indicato, controlla\n"
     price = item_price(item)
     bits = [f"{price:g} €" if price is not None else "?"]
     if item.get("brand_title"):
         bits.append(item["brand_title"])
     if item.get("size_title"):
         bits.append(item["size_title"])
+    if item.get("status"):
+        bits.append(item["status"])
     url = item.get("url") or ""
     if url.startswith("/"):
         url = BASE + url
     # il link va per ultimo: Telegram mostra l'anteprima dell'annuncio
-    return f"🆕 {item.get('title', '')}\n💶 " + " • ".join(bits) + f"\n{url}"
+    return warn + f"🆕 {item.get('title', '')}\n💶 " + " • ".join(bits) + f"\n{url}"
+
+
+TIE_WORDS = {"cravatta", "cravatte", "cravattino", "tie", "papillon"}
+TIE_OK = [w.strip().lower() for w in os.environ.get("TIE_OK", "marinella").split(",") if w.strip()]
+_db_exclude = []
+_exc_map = {}  # parola esclusa -> marca/parola che la fa passare comunque
+
+
+def _stem(w):
+    return w[:-1] if len(w) > 4 and w[-1] in "aeio" else w
+DEFECT_RE = re.compile(
+    r"difett|macchi|\bbuc[oah]|bucat|strapp|rott[oai]|sdrucit|mancan|tarl|usurat|scolorit|rovinat|danneggiat|infeltrit|\bfori\b|\bforo\b",
+    re.I,
+)
+
+
+async def load_exclude():
+    global _db_exclude
+    try:
+        rows = await db("select word, except_brand from cv_exclude", fetch=True)
+        _db_exclude = [r["word"] for r in rows]
+        _exc_map.clear()
+        _exc_map.update({r["word"]: (r["except_brand"] or "").lower().strip() for r in rows})
+    except Exception:
+        log.exception("lettura esclusioni")
+
+
+def is_fast(s):
+    name = ((s.get("brand") or s.get("keywords") or "")).lower()
+    return any(b in name for b in FAST_BRANDS)
+
+
+_fast_busy = False
+
+
+async def fast_poll(context: ContextTypes.DEFAULT_TYPE):
+    """Controllo rapido delle marche prioritarie: avviso subito, senza limiti di rotazione."""
+    global _fast_busy
+    if _fast_busy:
+        return
+    _fast_busy = True
+    try:
+        await load_exclude()
+        all_s = await db("select * from cv_searches where active order by id", fetch=True)
+        for s in [x for x in all_s if is_fast(x)]:
+            try:
+                items = await fetch_items(s)
+            except Blocked:
+                await asyncio.sleep(60)  # Vinted rallenta: pausa e riprova
+                return
+            except Exception:
+                log.exception("errore ricerca veloce %s", s["id"])
+                continue
+            rows = await db("select item_id from cv_seen where search_id=%s", (s["id"],), fetch=True)
+            seen = {r["item_id"] for r in rows}
+            new = [i for i in items if i.get("id") and int(i["id"]) not in seen]
+            for item in new:
+                await db(
+                    "insert into cv_seen(search_id,item_id) values(%s,%s) on conflict do nothing",
+                    (s["id"], int(item["id"])),
+                )
+            if not seen:
+                continue  # primo giro: niente avvisi per quelli già presenti
+            try:
+                await track(new, s)
+            except Exception:
+                log.exception("track fallito")
+            for item in new:
+                if matches(item, s):
+                    try:
+                        await context.bot.send_message(s["chat_id"], "⚡ " + format_item(item, s))
+                    except Exception:
+                        log.exception("invio fallito")
+    finally:
+        _fast_busy = False
 
 
 # ------------------------------------------------------------ controllo job
 async def poll(context: ContextTypes.DEFAULT_TYPE):
     global _last_block_alert, _offset
+    await load_exclude()
     all_s = await db("select * from cv_searches where active order by id", fetch=True)
+    all_s = [s for s in all_s if not is_fast(s)]
     if not all_s:
         return
     # con tante ricerche (es. un elenco di marche) se ne controlla un gruppo per giro, a rotazione
@@ -362,7 +489,7 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
         for item in new:
             if matches(item, s):
                 pr = item_price(item)
-                candidates.setdefault((s["chat_id"], int(item["id"])), (pr if pr is not None else 9999, item))
+                candidates.setdefault((s["chat_id"], int(item["id"])), (pr if pr is not None else 9999, item, s))
         for item in new:
             await db(
                 "insert into cv_seen(search_id,item_id) values(%s,%s) on conflict do nothing",
@@ -372,13 +499,13 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
 
     # invio: per ogni chat solo i MAX_ALERTS più economici del giro
     by_chat = {}
-    for (chat_id, _iid), (pr, item) in candidates.items():
-        by_chat.setdefault(chat_id, []).append((pr, item))
+    for (chat_id, _iid), (pr, item, srch) in candidates.items():
+        by_chat.setdefault(chat_id, []).append((pr, item, srch))
     for chat_id, lst in by_chat.items():
         lst.sort(key=lambda x: x[0])
-        for pr, item in lst[:MAX_ALERTS]:
+        for pr, item, srch in lst[:MAX_ALERTS]:
             try:
-                await context.bot.send_message(chat_id, format_item(item))
+                await context.bot.send_message(chat_id, format_item(item, srch))
             except Exception:
                 log.exception("invio fallito")
         if len(lst) > MAX_ALERTS:
@@ -424,6 +551,50 @@ async def check_gone(context: ContextTypes.DEFAULT_TYPE):
         else:
             await db("update cv_track set checked_at=now() where item_id=%s", (r["item_id"],))
         await asyncio.sleep(random.uniform(2, 4))
+
+
+async def escludi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    raw = " ".join(context.args).lower()
+    before, _, exc = raw.partition(" tranne ")
+    exc = exc.strip()
+    words = [w.strip() for w in before.replace(",", " ").split() if w.strip()]
+    if not words:
+        await update.message.reply_text(
+            "Scrivi le parole da escludere, es. /escludi cravatte foulard\n"
+            "Con eccezione: /escludi cravatte tranne marinella"
+        )
+        return
+    for w in words:
+        await db(
+            "insert into cv_exclude(word, except_brand) values(%s,%s) "
+            "on conflict (word) do update set except_brand=excluded.except_brand",
+            (w, exc or None),
+        )
+    await update.message.reply_text(
+        "🚫 Escluse: " + ", ".join(words) + (f" (tranne {exc})" if exc else "")
+        + "\nLe parole si controllano nel titolo."
+    )
+
+
+async def includi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    words = [w.strip().lower() for w in " ".join(context.args).replace(",", " ").split() if w.strip()]
+    for w in words:
+        await db("delete from cv_exclude where word=%s", (w,))
+    await update.message.reply_text("✅ Tolte dall'elenco: " + (", ".join(words) or "nessuna"))
+
+
+async def esclusioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await load_exclude()
+    await update.message.reply_text(
+        "🚫 Parole escluse:\n" + ", ".join(sorted(set(EXCLUDE + [w + (f" (tranne {_exc_map[w]})" if _exc_map.get(w) else "") for w in _db_exclude]))) +
+        "\n\nAggiungi: /escludi parola\nToglie dall'elenco: /includi parola (solo quelle aggiunte da qui)"
+    )
 
 
 async def tendenze(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -796,11 +967,15 @@ def main():
     app.add_handler(flow)
     app.add_handler(bulk)
     app.add_handler(CommandHandler("tendenze", tendenze))
+    app.add_handler(CommandHandler("escludi", escludi))
+    app.add_handler(CommandHandler("includi", includi))
+    app.add_handler(CommandHandler("esclusioni", esclusioni))
     app.add_handler(CommandHandler("svuota", svuota))
     app.add_handler(CommandHandler("lista", lista))
     app.add_handler(CommandHandler("rimuovi", rimuovi))
     app.add_handler(CallbackQueryHandler(on_delete, pattern="^del:"))
     app.job_queue.run_repeating(poll, interval=INTERVAL, first=20)
+    app.job_queue.run_repeating(fast_poll, interval=FAST_INTERVAL, first=30)
     app.job_queue.run_repeating(check_gone, interval=6 * 3600, first=3600)
     app.run_polling(drop_pending_updates=True)
 
