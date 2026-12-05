@@ -202,6 +202,10 @@ def normalize(it):
     iid = g("id")
     box = it.get("item_box") if isinstance(it.get("item_box"), dict) else {}
     first = (box.get("first_line") or "").strip()
+    label0 = (box.get("accessibility_label") or "")
+    m = re.search(r"(?:marque|marca|brand)\s*:\s*([^,]+)", label0, re.I)
+    # la prima riga è la marca solo se l'annuncio ne ha una; altrimenti Vinted ci mette il titolo
+    first = first if (m and first) else ""
     second = (box.get("second_line") or "").strip()
     label = (box.get("accessibility_label") or "")
     size_box, _, cond_box = second.partition("·")
