@@ -200,16 +200,44 @@ def normalize(it):
         return v or ""
 
     iid = g("id")
+    box = it.get("item_box") if isinstance(it.get("item_box"), dict) else {}
+    first = (box.get("first_line") or "").strip()
+    second = (box.get("second_line") or "").strip()
+    label = (box.get("accessibility_label") or "")
+    size_box, _, cond_box = second.partition("·")
+    status_id = g("status_id", "condition_id")
+    status_txt = str(name_of(g("status", "condition", "item_condition")) or "").lower()
+    if status_id is None:
+        sid, txt = parse_status(cond_box + " | " + label)
+        status_id, status_txt = sid, (status_txt or txt)
     return {
         "id": iid,
         "title": g("title", "name") or "",
         "price": g("price", "total_item_price"),
-        "brand_title": name_of(g("brand_title", "brand")),
-        "size_title": name_of(g("size_title", "size")),
-        "status": str(name_of(g("status", "condition", "item_condition")) or "").lower(),
-        "status_id": g("status_id", "condition_id"),
+        "brand_title": name_of(g("brand_title", "brand")) or first,
+        "size_title": name_of(g("size_title", "size")) or size_box.strip(),
+        "status": status_txt,
+        "status_id": status_id,
         "url": g("url", "path") or (f"/items/{iid}" if iid else ""),
     }
+
+
+# stato dell'articolo: Vinted lo scrive in francese o italiano a seconda dell'intestazione
+STATUS_PATTERNS = [
+    (6, "nuovo con cartellino", ("neuf avec", "nuovo con cartellino", "new with tags")),
+    (1, "nuovo senza cartellino", ("neuf sans", "nuovo senza cartellino", "new without tags")),
+    (2, "ottime condizioni", ("très bon état", "tres bon etat", "ottime", "ottimo", "very good")),
+    (3, "buone condizioni", ("bon état", "bon etat", "buone", "buono", "good")),
+    (4, "condizioni soddisfacenti", ("satisfaisant", "soddisfacent", "satisfactory")),
+]
+
+
+def parse_status(text):
+    low = (text or "").lower()
+    for sid, label, pats in STATUS_PATTERNS:
+        if any(p in low for p in pats):
+            return sid, label
+    return None, ""
 
 
 async def track(items, s):
