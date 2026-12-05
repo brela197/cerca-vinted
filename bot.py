@@ -9,7 +9,6 @@ Variabili d'ambiente su Render:
   INTERVAL       (facoltativo) secondi tra un controllo e l'altro, default 300
   PROXY_URL      (facoltativo) proxy residenziale, es. http://utente:password@host:porta
   BATCH          (facoltativo) quante ricerche controllare per giro, default 25
-  PRIORITY       (facoltativo) marche controllate a ogni giro, separate da virgola
 """
 import asyncio
 import logging
@@ -52,8 +51,6 @@ EXCLUDE = [w.strip().lower() for w in os.environ.get(
     "EXCLUDE",
     "orologio,uhr,watch,libro,libri,book,quadro,gioco,giochi,puzzle,profumo,parfum,cover,custodia,peluche,lego,cd,dvd,vinile",
 ).split(",") if w.strip()]
-# marche/parole da controllare a OGNI giro (le altre vanno a rotazione), es. PRIORITY="brunello cucinelli,loro piana,hermès"
-PRIORITY = [w.strip().lower() for w in os.environ.get("PRIORITY", "").split(",") if w.strip()]
 PROXY_URL = os.environ.get("PROXY_URL") or None  # es. http://utente:password@host:porta
 BASE = "https://www.vinted.it"
 UA = (
@@ -111,6 +108,16 @@ def init_db():
             item_id bigint not null,
             seen_at timestamptz default now(),
             primary key (search_id, item_id))"""
+    )
+    _db(
+        """create table if not exists cv_track (
+            item_id bigint primary key,
+            brand text,
+            title text,
+            price numeric,
+            first_seen timestamptz default now(),
+            checked_at timestamptz,
+            gone_at timestamptz)"""
     )
 
 
@@ -196,6 +203,20 @@ def normalize(it):
         "size_title": name_of(g("size_title", "size")),
         "url": g("url", "path") or (f"/items/{iid}" if iid else ""),
     }
+
+
+async def track(items, s):
+    """Salva gli annunci visti per poter contare poi quanti spariscono (venduti)."""
+    for item in items:
+        if not item.get("id"):
+            continue
+        brand = (item.get("brand_title") or s.get("brand") or "").strip()
+        if not brand:
+            continue
+        await db(
+            "insert into cv_track(item_id,brand,title,price) values(%s,%s,%s,%s) on conflict do nothing",
+            (int(item["id"]), brand.lower(), (item.get("title") or "")[:200], item_price(item)),
+        )
 
 
 async def fetch_items(s):
@@ -301,19 +322,10 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
     if not all_s:
         return
     # con tante ricerche (es. un elenco di marche) se ne controlla un gruppo per giro, a rotazione
-    def is_prio(x):
-        t = ((x["brand"] or "") + " " + x["keywords"]).lower()
-        return any(p in t for p in PRIORITY)
-
-    prio = [x for x in all_s if is_prio(x)]
-    rest = [x for x in all_s if not is_prio(x)]
-    room = max(0, BATCH - len(prio))
-    searches = list(prio)
-    if rest and room:
-        n = len(rest)
-        start = _offset % n
-        searches += [rest[(start + i) % n] for i in range(min(room, n))]
-        _offset = (start + room) % n
+    n = len(all_s)
+    start = _offset % n
+    searches = [all_s[(start + i) % n] for i in range(min(BATCH, n))]
+    _offset = (start + BATCH) % n
     candidates = {}
     for s in searches:
         try:
@@ -332,6 +344,10 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
 
         rows = await db("select item_id from cv_seen where search_id=%s", (s["id"],), fetch=True)
         seen = {r["item_id"] for r in rows}
+        try:
+            await track([i for i in items if i.get("id") and int(i["id"]) not in seen], s)
+        except Exception:
+            log.exception("track fallito")
         if not seen:
             # ricerca appena creata (es. con /marche): gli annunci già presenti non si segnalano
             for item in items:
@@ -370,6 +386,67 @@ async def poll(context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id, f"… altri {len(lst) - MAX_ALERTS} annunci saltati (restano i più economici).")
             except Exception:
                 pass
+
+
+# ------------------------------------------------- annunci spariti (venduti)
+async def item_is_gone(item_id):
+    """True se l'annuncio non è più acquistabile, False se è online, None se non si capisce."""
+    client = await get_client()
+    r = await client.get(f"{BASE}/items/{item_id}", headers={"Accept-Language": "it-IT,it;q=0.9"})
+    if r.status_code in (404, 410):
+        return True
+    if r.status_code != 200:
+        return None
+    txt = r.text or ""
+    if '"is_closed":true' in txt or '"is_hidden":true' in txt:
+        return True
+    if '"is_closed":false' in txt or '"can_buy":true' in txt:
+        return False
+    return None
+
+
+async def check_gone(context: ContextTypes.DEFAULT_TYPE):
+    rows = await db(
+        """select item_id from cv_track
+           where gone_at is null and first_seen < now() - interval '6 hours'
+             and first_seen > now() - interval '7 days'
+           order by coalesce(checked_at, first_seen) limit 40""",
+        fetch=True,
+    )
+    for r in rows:
+        try:
+            gone = await item_is_gone(r["item_id"])
+        except Exception:
+            log.exception("controllo %s", r["item_id"])
+            break
+        if gone is True:
+            await db("update cv_track set gone_at=now(), checked_at=now() where item_id=%s", (r["item_id"],))
+        else:
+            await db("update cv_track set checked_at=now() where item_id=%s", (r["item_id"],))
+        await asyncio.sleep(random.uniform(2, 4))
+
+
+async def tendenze(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    rows = await db(
+        """select brand, count(*) as visti, count(gone_at) as spariti,
+                  round(avg(price) filter (where gone_at is not null)::numeric, 0) as prezzo
+           from cv_track where first_seen > now() - interval '7 days'
+           group by brand having count(*) >= 3
+           order by count(gone_at) desc, count(*) desc limit 20""",
+        fetch=True,
+    )
+    if not rows:
+        await update.message.reply_text("Ancora pochi dati: ripassa tra un paio di giorni.")
+        return
+    lines = ["📈 Marche, ultimi 7 giorni (visti → spariti):"]
+    for r in rows:
+        pct = round(100 * r["spariti"] / r["visti"])
+        pr = f" • ~{int(r['prezzo'])} €" if r["prezzo"] is not None else ""
+        lines.append(f"{r['brand'].title()}: {r['visti']} → {r['spariti']} ({pct}%){pr}")
+    lines.append("\nSpariti = venduti o tolti dal venditore.")
+    await update.message.reply_text("\n".join(lines))
 
 
 # ---------------------------------------------------------------- comandi
@@ -718,11 +795,13 @@ def main():
     app.add_handler(CommandHandler("help", aiuto))
     app.add_handler(flow)
     app.add_handler(bulk)
+    app.add_handler(CommandHandler("tendenze", tendenze))
     app.add_handler(CommandHandler("svuota", svuota))
     app.add_handler(CommandHandler("lista", lista))
     app.add_handler(CommandHandler("rimuovi", rimuovi))
     app.add_handler(CallbackQueryHandler(on_delete, pattern="^del:"))
     app.job_queue.run_repeating(poll, interval=INTERVAL, first=20)
+    app.job_queue.run_repeating(check_gone, interval=6 * 3600, first=3600)
     app.run_polling(drop_pending_updates=True)
 
 
